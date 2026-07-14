@@ -21,7 +21,7 @@ const upload = multer({
 });
 
 // In-memory store (no DB needed)
-const accounts = {}; // { accountId: { id, name, phone, apiKey, status, qr } }
+const accounts = {}; // { accountId: { id, name, phone, apiKey, status, qr, messages, webhookUrl } }
 const manager = new WhatsAppManager(accounts);
 
 // ─── HEALTH CHECK ──────────────────────────────────────────────────────────────
@@ -42,7 +42,9 @@ app.get('/api/accounts', (req, res) => {
     phone: a.phone,
     apiKey: a.apiKey,
     status: a.status,
-    qr: a.status === 'qr_pending' ? a.qr : null
+    qr: a.status === 'qr_pending' ? a.qr : null,
+    webhookUrl: a.webhookUrl || null,
+    messageCount: a.messages ? a.messages.length : 0
   }));
   res.json(list);
 });
@@ -53,7 +55,7 @@ app.post('/api/accounts', (req, res) => {
   if (count >= 5) {
     return res.status(400).json({ error: 'Maximum 5 accounts allowed' });
   }
-  const { name } = req.body;
+  const { name, webhookUrl } = req.body;
   if (!name) return res.status(400).json({ error: 'Name is required' });
 
   const id = uuidv4();
@@ -66,7 +68,9 @@ app.post('/api/accounts', (req, res) => {
     apiKey,
     status: 'initializing',
     qr: null,
-    sock: null
+    sock: null,
+    messages: [],
+    webhookUrl: webhookUrl || null
   };
 
   // Start WhatsApp connection
@@ -102,6 +106,15 @@ app.post('/api/accounts/:id/reconnect', (req, res) => {
   res.json({ ok: true });
 });
 
+// Set / update webhook URL for an account (leave blank in body to remove it)
+app.post('/api/accounts/:id/webhook', (req, res) => {
+  const acc = accounts[req.params.id];
+  if (!acc) return res.status(404).json({ error: 'Account not found' });
+  const { webhookUrl } = req.body;
+  acc.webhookUrl = webhookUrl || null;
+  res.json({ ok: true, webhookUrl: acc.webhookUrl });
+});
+
 // ─── SEND API (authenticated by API key) ───────────────────────────────────────
 
 function resolveAccount(req, res) {
@@ -115,17 +128,22 @@ function resolveAccount(req, res) {
     res.status(401).json({ error: 'Invalid API key' });
     return null;
   }
+  return acc;
+}
+
+function requireConnected(acc, res) {
   if (acc.status !== 'connected') {
     res.status(503).json({ error: `Account not connected. Status: ${acc.status}` });
-    return null;
+    return false;
   }
-  return acc;
+  return true;
 }
 
 // Send text message
 app.post('/api/send/text', async (req, res) => {
   const acc = resolveAccount(req, res);
   if (!acc) return;
+  if (!requireConnected(acc, res)) return;
 
   const { to, message } = req.body;
   if (!to || !message) return res.status(400).json({ error: 'to and message are required' });
@@ -143,6 +161,7 @@ app.post('/api/send/text', async (req, res) => {
 app.post('/api/send/image', upload.single('image'), async (req, res) => {
   const acc = resolveAccount(req, res);
   if (!acc) return;
+  if (!requireConnected(acc, res)) return;
 
   const { to, caption } = req.body;
   if (!to) return res.status(400).json({ error: 'to is required' });
@@ -165,6 +184,7 @@ app.post('/api/send/image', upload.single('image'), async (req, res) => {
 app.post('/api/send/document', upload.single('file'), async (req, res) => {
   const acc = resolveAccount(req, res);
   if (!acc) return;
+  if (!requireConnected(acc, res)) return;
 
   const { to, filename, caption } = req.body;
   if (!to) return res.status(400).json({ error: 'to is required' });
@@ -188,6 +208,7 @@ app.post('/api/send/document', upload.single('file'), async (req, res) => {
 app.post('/api/send/buttons', async (req, res) => {
   const acc = resolveAccount(req, res);
   if (!acc) return;
+  if (!requireConnected(acc, res)) return;
 
   const { to, text, footer, buttons } = req.body;
   if (!to || !text || !buttons) return res.status(400).json({ error: 'to, text, and buttons are required' });
@@ -209,6 +230,33 @@ app.post('/api/send/buttons', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// ─── RECEIVE API (authenticated by API key) ────────────────────────────────────
+
+// Get received messages. Supports ?since=<timestamp ms> and ?limit=<n>
+app.get('/api/messages', (req, res) => {
+  const acc = resolveAccount(req, res);
+  if (!acc) return;
+
+  let msgs = acc.messages || [];
+
+  const since = req.query.since ? Number(req.query.since) : null;
+  if (since) msgs = msgs.filter(m => m.timestamp > since);
+
+  const limit = req.query.limit ? Number(req.query.limit) : null;
+  if (limit) msgs = msgs.slice(-limit);
+
+  res.json({ count: msgs.length, messages: msgs });
+});
+
+// Clear stored messages (e.g. after you've pulled/consumed them)
+app.delete('/api/messages', (req, res) => {
+  const acc = resolveAccount(req, res);
+  if (!acc) return;
+
+  acc.messages = [];
+  res.json({ ok: true });
 });
 
 // ─── HELPERS ───────────────────────────────────────────────────────────────────
