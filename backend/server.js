@@ -261,7 +261,13 @@ app.delete('/api/messages', (req, res) => {
 
 // ─── HELPERS ───────────────────────────────────────────────────────────────────
 function formatJid(to) {
-  // Remove any non-numeric chars except +
+  // If a full JID was already passed in (e.g. "53103160258795@lid" for a
+  // privacy-masked contact), use it exactly as-is — do NOT force it onto
+  // @s.whatsapp.net, or the message silently goes nowhere.
+  if (typeof to === 'string' && to.includes('@')) {
+    return to;
+  }
+  // Otherwise treat it as a plain phone number.
   let num = to.replace(/[^0-9]/g, '');
   return `${num}@s.whatsapp.net`;
 }
