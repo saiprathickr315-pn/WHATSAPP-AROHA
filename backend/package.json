@@ -1,4 +1,5 @@
 {
+<<<<<<< HEAD
   "name": "whatsapp-gateway-backend",
   "version": "1.0.0",
   "main": "server.js",
@@ -15,5 +16,15 @@
     "uuid": "^9.0.0",
     "pino": "^8.19.0",
     "pino-pretty": "^11.0.0"
+=======
+  "name": "whatsapp-gateway",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node backend/server.js",
+    "install-deps": "cd backend && npm install"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+>>>>>>> 3f8366d27fa55e4e6d4a8415fe74d00e04ad7e22
   }
 }

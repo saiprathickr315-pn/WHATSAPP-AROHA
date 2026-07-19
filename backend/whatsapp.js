@@ -19,9 +19,17 @@ const silentLogger = pino({ level: 'silent' });
 // Max number of incoming messages kept in memory per account
 const MAX_MESSAGES = 200;
 
+// Reconnect backoff: starts small, grows, caps out — avoids hammering
+// WhatsApp's servers (which can itself trigger a conflict/logout) while
+// still recovering quickly from a normal blip.
+const RECONNECT_BASE_MS = 3000;
+const RECONNECT_MAX_MS = 60000;
+
 class WhatsAppManager {
-  constructor(accounts) {
+  constructor(accounts, opts = {}) {
     this.accounts = accounts;
+    this.onStateChange = opts.onStateChange || (() => {}); // called whenever status/phone changes, for persistence
+    this.reconnectAttempts = {}; // { accountId: number }
   }
 
   async connect(id) {
@@ -64,6 +72,7 @@ class WhatsAppManager {
             acc.qr = qrDataUrl;
             acc.status = 'qr_pending';
             console.log(`[${acc.name}] QR ready`);
+            this.onStateChange(id, acc);
           } catch (e) {
             console.error('QR gen error:', e);
           }
@@ -71,18 +80,28 @@ class WhatsAppManager {
 
         if (connection === 'close') {
           const code = lastDisconnect?.error?.output?.statusCode;
+          const reasonText = Object.keys(DisconnectReason).find(
+            (k) => DisconnectReason[k] === code
+          ) || `code ${code}`;
           const shouldReconnect = code !== DisconnectReason.loggedOut;
 
           acc.status = 'disconnected';
           acc.sock = null;
-          console.log(`[${acc.name}] Disconnected. Code: ${code}. Reconnect: ${shouldReconnect}`);
+          console.log(`[${acc.name}] Disconnected. Reason: ${reasonText}. Reconnect: ${shouldReconnect}`);
+          this.onStateChange(id, acc);
 
           if (shouldReconnect) {
-            setTimeout(() => this.connect(id), 5000);
+            const attempt = (this.reconnectAttempts[id] || 0) + 1;
+            this.reconnectAttempts[id] = attempt;
+            const delay = Math.min(RECONNECT_BASE_MS * attempt, RECONNECT_MAX_MS);
+            console.log(`[${acc.name}] Reconnecting in ${Math.round(delay / 1000)}s (attempt ${attempt})...`);
+            setTimeout(() => this.connect(id), delay);
           } else {
-            // Logged out — clear session
+            // Logged out (e.g. unlinked from phone, or a real conflict) — clear
+            // session, this account needs a fresh QR scan.
             acc.status = 'logged_out';
             fs.rmSync(sessionDir, { recursive: true, force: true });
+            this.onStateChange(id, acc);
           }
         }
 
@@ -90,7 +109,9 @@ class WhatsAppManager {
           acc.status = 'connected';
           acc.qr = null;
           acc.phone = sock.user?.id?.split(':')[0] || null;
+          this.reconnectAttempts[id] = 0; // reset backoff on a clean connect
           console.log(`[${acc.name}] Connected! Phone: ${acc.phone}`);
+          this.onStateChange(id, acc);
         }
       });
 
@@ -106,7 +127,7 @@ class WhatsAppManager {
           if (!msg.message) continue; // e.g. reactions/protocol messages with no content
           if (msg.key.fromMe) continue; // skip messages you sent yourself
 
-          const parsed = this._parseMessage(msg);
+          const parsed = await this._parseMessage(msg, sock);
           if (!parsed) continue;
 
           acc.messages.push(parsed);
@@ -114,7 +135,7 @@ class WhatsAppManager {
             acc.messages.splice(0, acc.messages.length - MAX_MESSAGES);
           }
 
-          console.log(`[${acc.name}] Message from ${parsed.from}: ${parsed.text || '(' + parsed.type + ')'}`);
+          console.log(`[${acc.name}] Message from ${parsed.from}${parsed.isLid ? ' (lid, unresolved)' : ''}: ${parsed.text || '(' + parsed.type + ')'}`);
 
           // Optional webhook forwarding, if the account was created with one
           if (acc.webhookUrl) {
@@ -128,12 +149,38 @@ class WhatsAppManager {
     } catch (err) {
       console.error(`[${id}] Connection error:`, err.message);
       acc.status = 'error';
+      this.onStateChange(id, acc);
       setTimeout(() => this.connect(id), 10000);
     }
   }
 
+  // Best-effort: WhatsApp increasingly masks real phone numbers behind opaque
+  // "@lid" IDs for privacy. Baileys can *sometimes* resolve the real number
+  // via its internal LID<->phone-number mapping, depending on version and
+  // whether it has seen that mapping yet. If it can't, we fall back to the
+  // LID itself — replies still work fine via `jid`, they just won't display
+  // a real phone number for that contact.
+  async _resolveRealNumber(sock, jid) {
+    if (!jid || !jid.endsWith('@lid')) {
+      return jid ? jid.split('@')[0] : null;
+    }
+    try {
+      if (sock.signalRepository?.lidMapping?.getPNForLID) {
+        const pn = await sock.signalRepository.lidMapping.getPNForLID(jid);
+        if (pn) return String(pn).split('@')[0];
+      }
+      if (typeof sock.getPNFromLID === 'function') {
+        const pn = await sock.getPNFromLID(jid);
+        if (pn) return String(pn).split('@')[0];
+      }
+    } catch (e) {
+      // fall through to null below
+    }
+    return null; // could not resolve — caller falls back to the raw LID number
+  }
+
   // Extracts a simple, uniform shape out of Baileys' many message types
-  _parseMessage(msg) {
+  async _parseMessage(msg, sock) {
     const content = msg.message;
     if (!content) return null;
 
@@ -177,12 +224,14 @@ class WhatsAppManager {
     }
 
     const jid = msg.key.remoteJid || '';
-    const phone = jid.split('@')[0];
+    const isLid = jid.endsWith('@lid');
+    const resolvedNumber = isLid ? await this._resolveRealNumber(sock, jid) : jid.split('@')[0];
 
     return {
       id: msg.key.id,
-      from: phone,
-      jid,
+      from: resolvedNumber || jid.split('@')[0], // best real number we have, or the raw lid number as fallback
+      jid, // ALWAYS use this (not `from`) when replying — preserves @lid vs @s.whatsapp.net correctly
+      isLid,
       pushName: msg.pushName || null,
       type,
       text,
@@ -209,7 +258,7 @@ class WhatsAppManager {
       } catch (e) {}
       acc.sock = null;
     }
-    acc.status = 'disconnected';
+    if (acc) acc.status = 'disconnected';
   }
 }
 
